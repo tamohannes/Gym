@@ -12,7 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
+import random
 from asyncio import sleep
 from typing import (
     Any,
@@ -84,7 +86,6 @@ from typing_extensions import TypedDict
 
 from nemo_gym.server_utils import (
     _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG,
-    MAX_NUM_TRIES,
     ClientResponse,
     get_response_json,
     raise_for_status,
@@ -461,12 +462,51 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
 # 500 is internal server error, which may sporadically occur
 # 502 is Bad gateway (when the endpoint is overloaded)
 # 504 is Gateway timeout (when the endpoint config has too low of a gateway timeout setting for the model to finish generating)
+# Kept as historical sets for back-compat with downstream importers
+# (browsecomp_advanced_harness, tavily_search). Internal retry policy in
+# ``NeMoGymAsyncOpenAI`` no longer treats them differently.
 RATE_LIMIT_ERROR_CODES = [429, 502, 503, 504, 520]
 RETRY_ERROR_CODES = RATE_LIMIT_ERROR_CODES + [500]
+
+# Backoff with jitter — replaces the previous flat 0.5s sleep that allowed
+# retry chains of 30+ on flaky upstreams (observed: judge proxy hit 41 retries
+# in 20.5s of pure sleep, hammering Gemini quota into RESOURCE_EXHAUSTED).
+# Schedule: 5s, 10s, 10s, 10s, 10s (cap-bounded) — short enough to recover
+# from a transient blip, long enough to let a quota window roll over.
+RETRY_INITIAL_BACKOFF_SECONDS = 5.0
+RETRY_MAX_BACKOFF_SECONDS = 10.0
+RETRY_BACKOFF_MULTIPLIER = 2.0
+RETRY_BACKOFF_JITTER = 0.25  # +/- 25% randomization to avoid thundering-herd on shared quotas
+RETRY_MAX_RETRY_AFTER_SECONDS = 300.0  # honor server's Retry-After but cap to avoid pathological hangs
+RETRY_MAX_TRIES = 6  # 1 + 5 retries → worst-case ~45s of backoff before giving up
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """Parse RFC 7231 Retry-After (delta-seconds only; HTTP-dates ignored)."""
+    if not value:
+        return None
+    try:
+        seconds = float(value.strip())
+    except (TypeError, ValueError):
+        return None
+    if seconds < 0:
+        return None
+    return min(seconds, RETRY_MAX_RETRY_AFTER_SECONDS)
+
+
+def _next_backoff(attempt: int) -> float:
+    """Exponential backoff with jitter; ``attempt`` is the just-failed try (1-indexed)."""
+    base = min(
+        RETRY_INITIAL_BACKOFF_SECONDS * (RETRY_BACKOFF_MULTIPLIER ** (attempt - 1)),
+        RETRY_MAX_BACKOFF_SECONDS,
+    )
+    return base * (1.0 + random.uniform(-RETRY_BACKOFF_JITTER, RETRY_BACKOFF_JITTER))
 
 
 class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
     """This is just a stub class that wraps around aiohttp"""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     base_url: str
     api_key: str
@@ -475,6 +515,23 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
         default=False,
         description="Set this to true if this particular client is only used to call internal NeMo Gym servers.",
     )
+    max_concurrent_requests: Optional[int] = Field(
+        default=None,
+        description=(
+            "Cap on in-flight upstream requests from this client (process-local "
+            "asyncio.Semaphore). Set on rate-limited endpoints (e.g. Gemini) to "
+            "stay under quota regardless of caller fan-out. None = unlimited."
+        ),
+    )
+    _semaphore: Optional[asyncio.Semaphore] = None
+
+    def _get_semaphore(self) -> Optional[asyncio.Semaphore]:
+        # Lazy init: asyncio.Semaphore needs a running event loop.
+        if self.max_concurrent_requests is None:
+            return None
+        if self._semaphore is None:
+            self._semaphore = asyncio.Semaphore(self.max_concurrent_requests)
+        return self._semaphore
 
     async def _request(self, **request_kwargs: Dict) -> ClientResponse:
         request_kwargs = request_kwargs | {
@@ -484,28 +541,37 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             "_internal": self.internal,
         }
 
-        max_num_tries = MAX_NUM_TRIES
-        tries = 0
-        while tries < max_num_tries:
-            tries += 1
+        sem = self._get_semaphore()
+        if sem is not None:
+            async with sem:
+                return await self._request_with_retry(**request_kwargs)
+        return await self._request_with_retry(**request_kwargs)
+
+    async def _request_with_retry(self, **request_kwargs: Dict) -> ClientResponse:
+        for attempt in range(1, RETRY_MAX_TRIES + 1):
             response = await request(**request_kwargs)
-
-            if response.status in RETRY_ERROR_CODES:
-                # If we hit a rate limit, we don't want to hit max num tries, so we increment both.
-                if response.status in RATE_LIMIT_ERROR_CODES:
-                    max_num_tries += 1
-
-                content = (await response.content.read()).decode()
-                print(
-                    f"Hit a {response.status} trying to query an OpenAI endpoint (try {tries}). Sleeping 0.5s. Error message: {content}"
-                )
-                await sleep(0.5)
-                continue
-            else:
+            if response.status not in RETRY_ERROR_CODES:
                 return response
+            if attempt == RETRY_MAX_TRIES:
+                # Last attempt — surface the upstream error.
+                await raise_for_status(response)
+                raise RuntimeError(
+                    f"Retries exhausted ({RETRY_MAX_TRIES}) on {request_kwargs.get('url')}; "
+                    f"last status {response.status}"
+                )
 
-        # We've exited the loop
-        await raise_for_status(response)
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+            backoff = retry_after if retry_after is not None else _next_backoff(attempt)
+            content = (await response.content.read()).decode()
+            print(
+                f"Hit a {response.status} on {request_kwargs.get('url')} "
+                f"(try {attempt}/{RETRY_MAX_TRIES}). Sleeping {backoff:.2f}s"
+                f"{' (Retry-After)' if retry_after is not None else ''}. "
+                f"Error message: {content}"
+            )
+            await sleep(backoff)
+        # Unreachable — loop always runs ≥1 iteration with RETRY_MAX_TRIES≥1.
+        raise RuntimeError("Unreachable: retry loop exited without a response")
 
     async def _raise_for_status(self, response: ClientResponse, request_kwargs: Dict[str, Any]) -> None:
         if not response.ok and _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG:
