@@ -66,6 +66,7 @@ from nemo_gym.server_utils import (
     BaseRunServerInstanceConfig,
     BaseServer,
     SimpleServer,
+    install_trusted_ingress_auth,
 )
 
 
@@ -77,7 +78,8 @@ _ANTHROPIC_CONVERTER = AnthropicConverter()
 
 
 class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
-    pass
+    trusted_ingress_token_env_var: Optional[str] = None
+    trusted_ingress_header_name: Optional[str] = None
 
 
 class BaseResponsesAPIModel(BaseServer):
@@ -91,6 +93,11 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         self.setup_session_middleware(app)
         capture_config = ModelCallCaptureConfig.model_validate(self.server_client.global_config_dict)
         install_model_call_capture(app, capture_config, model_server_name=self.config.name)
+        install_trusted_ingress_auth(
+            app,
+            token_env_var=self.config.trusted_ingress_token_env_var,
+            header_name=self.config.trusted_ingress_header_name,
+        )
 
         app.post("/v1/chat/completions")(self.chat_completions_dispatch)
 

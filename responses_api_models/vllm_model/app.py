@@ -24,7 +24,7 @@ from typing import Any, ClassVar, Dict, List, Optional, Union
 
 from aiohttp.client_exceptions import ClientResponseError
 from fastapi import Request
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from nemo_gym.base_responses_api_model import (
     BaseResponsesAPIModelConfig,
@@ -149,7 +149,8 @@ def _append_transport_io(event: Dict[str, Any]) -> None:
 
 class VLLMModelConfig(BaseResponsesAPIModelConfig):
     base_url: Union[str, List[str]]
-    api_key: str
+    api_key: Optional[str] = None
+    api_key_env_var: Optional[str] = None
     model: str
     return_token_id_information: bool
     # Request inline prompt and generation token IDs from compatible vLLM endpoints.
@@ -224,6 +225,14 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # When None, falls back to ``model``.
     tokenizer: Optional[str] = None
 
+    @model_validator(mode="after")
+    def validate_api_key_source(self) -> "VLLMModelConfig":
+        if (self.api_key is None) == (self.api_key_env_var is None):
+            raise ValueError("configure exactly one of api_key or api_key_env_var")
+        if self.api_key_env_var == "":
+            raise ValueError("api_key_env_var must be non-empty")
+        return self
+
     def model_post_init(self, context):
         if isinstance(self.base_url, str):
             self.base_url = [self.base_url]
@@ -264,10 +273,17 @@ class VLLMModel(SimpleResponsesAPIModel):
                 self.config.sampling_overrides,
             )
 
+        api_key = self.config.api_key
+        if self.config.api_key_env_var is not None:
+            api_key = os.environ.get(self.config.api_key_env_var, "")
+            if len(api_key) < 32:
+                raise RuntimeError("policy generation authentication is unavailable")
+        assert api_key is not None
+
         self._clients = [
             NeMoGymAsyncOpenAI(
                 base_url=base_url,
-                api_key=self.config.api_key,
+                api_key=api_key,
                 default_headers=self.config.default_headers,
             )
             for base_url in self.config.base_url

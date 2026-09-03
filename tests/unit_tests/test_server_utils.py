@@ -12,10 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import socket
 from unittest.mock import AsyncMock, MagicMock
 
-from pytest import MonkeyPatch, raises
+from aiohttp import ClientOSError, ClientSession, ServerDisconnectedError
+from pytest import MonkeyPatch, mark, raises
 
 import nemo_gym.global_config
 import nemo_gym.server_utils
@@ -148,6 +150,214 @@ class TestServerUtils:
             url_path="blah blah",
         )
         assert "my mock response" == actual_response
+
+    @mark.parametrize(
+        "url_path",
+        (
+            "/run",
+            "/verify?attempt=1",
+            "/ng-rollout/task-7/run/",
+            "/ng-rollout/task-7/verify",
+            "/rollout/task-7/run",
+            "/rollout/task-7/verify/",
+            "/seed_session",
+            "/v1/responses",
+            "/ng-rollout/task-7/v1/responses",
+            "/stateful_python_code_exec",
+            "/ng-rollout/task-7/stateful_python_code_exec",
+        ),
+    )
+    @mark.parametrize(
+        "disconnect_error",
+        (
+            ServerDisconnectedError("response closed"),
+            ClientOSError(104, "connection reset"),
+            asyncio.TimeoutError("response timeout"),
+        ),
+    )
+    async def test_side_effecting_post_disconnect_is_not_replayed(
+        self,
+        monkeypatch: MonkeyPatch,
+        url_path: str,
+        disconnect_error: Exception,
+    ) -> None:
+        client = MagicMock()
+        client.request = AsyncMock(side_effect=disconnect_error)
+        monkeypatch.setattr(
+            nemo_gym.server_utils,
+            "get_global_aiohttp_client",
+            lambda: client,
+        )
+
+        with raises(type(disconnect_error)):
+            await nemo_gym.server_utils.request(
+                method="POST",
+                url=f"http://resources-server:6000{url_path}",
+                _internal=True,
+                json={"candidate": "answer"},
+            )
+
+        assert client.request.await_count == 1
+
+    async def test_idempotent_request_keeps_disconnect_retry(self, monkeypatch: MonkeyPatch) -> None:
+        expected_response = MagicMock()
+        client = MagicMock()
+        client.request = AsyncMock(
+            side_effect=[
+                ServerDisconnectedError("response closed"),
+                expected_response,
+            ]
+        )
+        monkeypatch.setattr(
+            nemo_gym.server_utils,
+            "get_global_aiohttp_client",
+            lambda: client,
+        )
+        sleep = AsyncMock()
+        monkeypatch.setattr(nemo_gym.server_utils.asyncio, "sleep", sleep)
+
+        response = await nemo_gym.server_utils.request(
+            method="GET",
+            url="http://resources-server:6000/health",
+            _internal=True,
+        )
+
+        assert response is expected_response
+        assert client.request.await_count == 2
+        sleep.assert_awaited_once_with(0.5)
+
+    @mark.parametrize(
+        "url_path",
+        (
+            "/verify",
+            "/seed_session",
+            "/v1/responses",
+            "/ng-rollout/task-7/v1/responses",
+            "/stateful_python_code_exec",
+            "/ng-rollout/task-7/stateful_python_code_exec",
+        ),
+    )
+    async def test_post_disconnect_after_server_execution_is_not_replayed(
+        self,
+        monkeypatch: MonkeyPatch,
+        url_path: str,
+    ) -> None:
+        executions = 0
+        executed = asyncio.Event()
+
+        async def execute_then_disconnect(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+        ) -> None:
+            nonlocal executions
+            try:
+                raw_headers = await reader.readuntil(b"\r\n\r\n")
+                content_length = 0
+                for line in raw_headers.split(b"\r\n"):
+                    name, separator, value = line.partition(b":")
+                    if separator and name.strip().lower() == b"content-length":
+                        content_length = int(value.strip())
+                        break
+                if content_length:
+                    await reader.readexactly(content_length)
+                executions += 1
+                executed.set()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(
+            execute_then_disconnect,
+            host="127.0.0.1",
+            port=0,
+        )
+        address = server.sockets[0].getsockname()
+
+        async with ClientSession() as client:
+            monkeypatch.setattr(
+                nemo_gym.server_utils,
+                "get_global_aiohttp_client",
+                lambda: client,
+            )
+            try:
+                with raises((ServerDisconnectedError, ClientOSError)):
+                    await nemo_gym.server_utils.request(
+                        method="POST",
+                        url=f"http://127.0.0.1:{address[1]}{url_path}",
+                        _internal=True,
+                        json={"candidate": "answer"},
+                    )
+                await asyncio.wait_for(executed.wait(), timeout=1.0)
+                await asyncio.sleep(0)
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        assert executions == 1
+
+    async def test_ServerClient_adds_trusted_ingress_only_to_protected_paths(self, monkeypatch: MonkeyPatch) -> None:
+        token = "trusted-orchestrator-token-0123456789"
+        monkeypatch.setenv("TEST_TRUSTED_INGRESS_TOKEN", token)
+        server_client = ServerClient(
+            head_server_config=BaseServerConfig(host="head", port=1),
+            global_config_dict=DictConfig(
+                {
+                    "protected": {
+                        "responses_api_agents": {
+                            "agent": {
+                                "host": "agent",
+                                "port": 2,
+                                "trusted_ingress_token_env_var": "TEST_TRUSTED_INGRESS_TOKEN",
+                                "trusted_ingress_header_name": "X-Test-Trusted-Ingress",
+                            }
+                        }
+                    }
+                }
+            ),
+        )
+        request_mock = AsyncMock(return_value="response")
+        monkeypatch.setattr(nemo_gym.server_utils, "request", request_mock)
+
+        for path in (
+            "/run",
+            "/aggregate_metrics",
+            "/v1/responses",
+            "/ng-rollout/0-0-0/v1/responses",
+            "/ng-rollout/0-0-0/run",
+            "/rollout/0-0-0/run",
+        ):
+            await server_client.post("protected", path, headers={"X-Caller": "preserved"})
+            assert request_mock.await_args.kwargs["headers"] == {
+                "X-Caller": "preserved",
+                "X-Test-Trusted-Ingress": token,
+            }
+
+        request_mock.reset_mock()
+        await server_client.get("protected", "/health")
+        assert "headers" not in request_mock.await_args.kwargs
+
+    async def test_ServerClient_trusted_ingress_fails_closed_without_secret(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.delenv("TEST_TRUSTED_INGRESS_TOKEN", raising=False)
+        server_client = ServerClient(
+            head_server_config=BaseServerConfig(host="head", port=1),
+            global_config_dict=DictConfig(
+                {
+                    "protected": {
+                        "responses_api_agents": {
+                            "agent": {
+                                "host": "agent",
+                                "port": 2,
+                                "trusted_ingress_token_env_var": "TEST_TRUSTED_INGRESS_TOKEN",
+                                "trusted_ingress_header_name": "X-Test-Trusted-Ingress",
+                            }
+                        }
+                    }
+                }
+            ),
+        )
+
+        with raises(RuntimeError, match="trusted ingress authentication is unavailable"):
+            await server_client.post("protected", "/v1/responses")
 
     def test_BaseServer_load_config_from_global_config(self, monkeypatch: MonkeyPatch) -> None:
         # Clear any lingering env vars.

@@ -67,6 +67,38 @@ class TestBaseResponsesAPIModel:
         model = TestSimpleResponsesAPIModel(config=config, server_client=server_client)
         model.setup_webserver()
 
+    def test_trusted_ingress_blocks_direct_policy_proxy_calls(self, monkeypatch) -> None:
+        token = "trusted-orchestrator-token-0123456789"
+        monkeypatch.setenv("TEST_TRUSTED_INGRESS_TOKEN", token)
+        config = BaseResponsesAPIModelConfig(
+            host="",
+            port=0,
+            entrypoint="",
+            name="policy-model",
+            trusted_ingress_token_env_var="TEST_TRUSTED_INGRESS_TOKEN",
+            trusted_ingress_header_name="X-Test-Trusted-Ingress",
+        )
+
+        class ProtectedModel(SimpleResponsesAPIModel):
+            async def chat_completions(self, body=...):
+                raise AssertionError("untrusted request reached model")
+
+            async def responses(self, body=...):
+                raise AssertionError("untrusted request reached model")
+
+        server_client = MagicMock(spec=ServerClient)
+        server_client.global_config_dict = {"observability_enabled": False}
+        client = TestClient(ProtectedModel(config=config, server_client=server_client).setup_webserver())
+        for path in (
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/ng-rollout/0-0-0/v1/responses",
+        ):
+            response = client.post(path, json={})
+            assert response.status_code == 403
+            assert response.json() == {"detail": "forbidden"}
+
 
 def _capture_config(tmp_path, *, enabled: bool = True) -> ModelCallCaptureConfig:
     return ModelCallCaptureConfig(

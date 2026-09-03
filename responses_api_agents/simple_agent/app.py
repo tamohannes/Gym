@@ -77,6 +77,14 @@ class SimpleAgentVerifyResponse(BaseVerifyResponse):
 class SimpleAgent(SimpleResponsesAPIAgent):
     config: SimpleAgentConfig
 
+    def verification_headers(
+        self,
+        body: SimpleAgentRunRequest,
+        verify_request: SimpleAgentVerifyRequest,
+    ) -> dict[str, str]:
+        """Return headers added only to the post-generation verify request."""
+        return {}
+
     async def _create_episode(
         self,
         body: NeMoGymResponseCreateParamsNonStreaming,
@@ -326,11 +334,13 @@ class SimpleAgent(SimpleResponsesAPIAgent):
 
         verify_request = SimpleAgentVerifyRequest.model_validate(body.model_dump() | {"response": model_response_json})
 
+        verification_headers = self.verification_headers(body, verify_request)
         verify_response = await self.server_client.post(
             server_name=self.config.resources_server.name,
             url_path="/verify",
             json=verify_request.model_dump(),
             cookies=cookies,
+            **({"headers": verification_headers} if verification_headers else {}),
         )
         await raise_for_status(verify_response)
         result = await get_response_json(verify_response)

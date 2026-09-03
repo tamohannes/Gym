@@ -38,12 +38,14 @@ from nemo_gym.server_utils import (
     BaseServer,
     SimpleServer,
     apply_rollout_prefix,
+    install_trusted_ingress_auth,
     rollout_path_prefix,
 )
 
 
 class BaseResponsesAPIAgentConfig(BaseRunServerInstanceConfig):
-    pass
+    trusted_ingress_token_env_var: Optional[str] = None
+    trusted_ingress_header_name: Optional[str] = None
 
 
 class BaseResponsesAPIAgent(BaseServer):
@@ -57,6 +59,11 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         app = FastAPI()
 
         self.setup_session_middleware(app)
+        install_trusted_ingress_auth(
+            app,
+            token_env_var=self.config.trusted_ingress_token_env_var,
+            header_name=self.config.trusted_ingress_header_name,
+        )
 
         app.post("/v1/responses")(self.responses)
         # Prefixed twin of /v1/responses: a self-call made with url_path_for_run() lands here, and

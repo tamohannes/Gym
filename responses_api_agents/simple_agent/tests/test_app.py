@@ -388,6 +388,62 @@ class TestApp:
         ]
         assert "ng_trajectory" not in result.model_dump(mode="json")
 
+    async def test_verification_headers_are_added_only_after_generation(self) -> None:
+        class HeaderAgent(SimpleAgent):
+            def verification_headers(self, body, verify_request):
+                assert verify_request.response.output[0].content[0].text == "candidate"
+                return {"X-Test-Verify": "one-use"}
+
+        server, server_client = _make_agent(False, HeaderAgent)
+        model_response = {
+            "id": "response-1",
+            "created_at": 1.0,
+            "model": "model",
+            "object": "response",
+            "output": [
+                {
+                    "id": "message-1",
+                    "content": [
+                        {
+                            "annotations": [],
+                            "text": "candidate",
+                            "type": "output_text",
+                        }
+                    ],
+                    "role": "assistant",
+                    "status": "completed",
+                    "type": "message",
+                }
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+
+        async def post(*, url_path, **kwargs):
+            if url_path == "/seed_session":
+                assert "headers" not in kwargs
+                return _mock_response()
+            if url_path.endswith("/v1/responses"):
+                assert "headers" not in kwargs
+                return _mock_response(model_response)
+            assert url_path == "/verify"
+            assert kwargs["headers"] == {"X-Test-Verify": "one-use"}
+            return _mock_response(kwargs["json"] | {"reward": 1.0})
+
+        server_client.post = AsyncMock(side_effect=post)
+        body = SimpleAgentRunRequest.model_validate(
+            {
+                "responses_create_params": {"input": "question"},
+                TASK_INDEX_KEY_NAME: 0,
+                ROLLOUT_INDEX_KEY_NAME: 0,
+            }
+        )
+
+        result = await server.run(MagicMock(cookies={}), body)
+
+        assert result.reward == 1.0
+
     async def test_responses_continues_on_malformed_tool_call_arguments(self, monkeypatch: MonkeyPatch) -> None:
         """Malformed JSON in a tool-call's arguments must not crash the rollout.
 

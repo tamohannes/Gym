@@ -14,6 +14,7 @@
 # limitations under the License.
 import asyncio
 import atexit
+import hmac
 import json
 import resource
 import socket
@@ -76,6 +77,87 @@ from nemo_gym.rollout_correlation import current_rollout_id, maybe_rollout_id_fr
 
 _GLOBAL_AIOHTTP_CLIENT: Union[None, ClientSession] = None
 _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG: bool = False
+
+TRUSTED_INGRESS_TOKEN_ENV_VAR_FIELD = "trusted_ingress_token_env_var"
+TRUSTED_INGRESS_HEADER_NAME_FIELD = "trusted_ingress_header_name"
+
+
+def is_trusted_ingress_path(url_path: str) -> bool:
+    """Whether ``url_path`` is an internal agent/model execution endpoint."""
+    path = url_path.partition("?")[0].rstrip("/") or "/"
+    if path in {
+        "/run",
+        "/aggregate_metrics",
+        "/v1/responses",
+        "/v1/chat/completions",
+        "/v1/messages",
+    }:
+        return True
+
+    for prefix in (f"/{ROLLOUT_PATH_PREFIX}/", "/rollout/"):
+        if not path.startswith(prefix):
+            continue
+        remainder = path[len(prefix) :]
+        rollout_id, separator, endpoint = remainder.partition("/")
+        return bool(rollout_id and separator) and f"/{endpoint}" in {
+            "/run",
+            "/aggregate_metrics",
+            "/v1/responses",
+            "/v1/chat/completions",
+            "/v1/messages",
+        }
+    return False
+
+
+def install_trusted_ingress_auth(
+    app: FastAPI,
+    *,
+    token_env_var: Optional[str],
+    header_name: Optional[str],
+) -> None:
+    """Require a process-local secret on internal execution endpoints.
+
+    Only the environment-variable name is stored in Gym's shared config. The
+    value stays in trusted process environments and is added by ``ServerClient``.
+    """
+    if (token_env_var is None) != (header_name is None):
+        raise RuntimeError("trusted ingress authentication requires both env-var and header names")
+    if token_env_var is None:
+        return
+    if not token_env_var or not header_name:
+        raise RuntimeError("trusted ingress authentication names must be non-empty")
+
+    expected = environ.get(token_env_var, "")
+    if len(expected) < 32:
+        raise RuntimeError("trusted ingress authentication is unavailable")
+
+    @app.middleware("http")
+    async def require_trusted_ingress(request: Request, call_next):
+        if is_trusted_ingress_path(request.url.path):
+            presented = request.headers.get(header_name, "")
+            if not hmac.compare_digest(presented, expected):
+                return JSONResponse(status_code=403, content={"detail": "forbidden"})
+        return await call_next(request)
+
+
+def _trusted_ingress_headers(
+    server_config_dict: DictConfig,
+    url_path: str,
+) -> dict[str, str]:
+    """Resolve a trusted header without serializing its value into global config."""
+    token_env_var = server_config_dict.get(TRUSTED_INGRESS_TOKEN_ENV_VAR_FIELD)
+    header_name = server_config_dict.get(TRUSTED_INGRESS_HEADER_NAME_FIELD)
+    if token_env_var is None and header_name is None:
+        return {}
+    if not isinstance(token_env_var, str) or not isinstance(header_name, str):
+        raise RuntimeError("trusted ingress authentication is misconfigured")
+    if not is_trusted_ingress_path(url_path):
+        return {}
+
+    token = environ.get(token_env_var, "")
+    if len(token) < 32:
+        raise RuntimeError("trusted ingress authentication is unavailable")
+    return {header_name: token}
 
 
 class GlobalAIOHTTPAsyncClientConfig(BaseModel):
@@ -204,6 +286,18 @@ DISCONNECTED_CLIENT_OS_HELP_TEXT = """We've run into this issue in two different
     - Increase adapter server replicas."""
 
 
+def _must_not_replay_after_disconnect(method: str, url: str) -> bool:
+    """Return whether an ambiguous failure must fail closed instead of replaying.
+
+    Gym POST paths include dynamic resource-tool names, so there is no complete
+    safe path allowlist.  Treat every POST as potentially side effecting.  A
+    future proven-idempotent POST can add an explicit call-site opt-in rather
+    than weakening this default.
+    """
+    del url
+    return method.upper() == "POST"
+
+
 async def request(
     method: str, url: str, _internal: bool = False, **kwargs: Unpack[_RequestOptions]
 ) -> ClientResponse:  # pragma: no cover
@@ -217,10 +311,13 @@ async def request(
     num_tries = 1
     retries = 0
     retry_start = time.monotonic()
+    must_not_replay = _must_not_replay_after_disconnect(method, url)
     while True:
         try:
             return await client.request(method=method, url=url, **kwargs)
         except ServerDisconnectedError:
+            if must_not_replay:
+                raise
             global _NUM_SERVER_DISCONNECTED_ERROR
             _NUM_SERVER_DISCONNECTED_ERROR += 1
             retries += 1
@@ -233,6 +330,8 @@ async def request(
 
             await asyncio.sleep(0.5)
         except ClientOSError:
+            if must_not_replay:
+                raise
             global _NUM_CLIENT_OS_ERROR
             _NUM_CLIENT_OS_ERROR += 1
             retries += 1
@@ -245,6 +344,8 @@ async def request(
 
             await asyncio.sleep(0.5)
         except Exception as e:
+            if must_not_replay:
+                raise
             if _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG:
                 print_exc()
 
@@ -267,7 +368,8 @@ async def raise_for_status(response: ClientResponse) -> None:  # pragma: no cove
     if not response.ok:
         content = await response.content.read()
         if _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG:
-            print(f"""Request info: {response.request_info}
+            request_info = response.request_info
+            print(f"""Request: {request_info.method} {request_info.real_url}
 Response content: {content}""")
 
         try:
@@ -355,6 +457,11 @@ class ServerClient(BaseModel):
             and not url_path.startswith(f"/{ROLLOUT_PATH_PREFIX}/")
         ):
             url_path = f"{rollout_path_prefix(rollout_id)}{url_path}"
+
+        trusted_headers = _trusted_ingress_headers(server_config_dict, url_path)
+        if trusted_headers:
+            existing_headers = kwargs.get("headers") or {}
+            kwargs["headers"] = {**dict(existing_headers), **trusted_headers}
 
         return await request(method=method, url=f"{base_url}{url_path}", _internal=True, **kwargs)
 

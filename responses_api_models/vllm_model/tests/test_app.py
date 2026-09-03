@@ -734,6 +734,50 @@ class TestApp:
     async def test_sanity(self, monkeypatch: MonkeyPatch) -> None:
         self._setup_server(monkeypatch)
 
+    def test_api_key_can_be_resolved_from_process_env(self, monkeypatch: MonkeyPatch) -> None:
+        token = "policy-generation-token-01234567890123456789"
+        monkeypatch.setenv("TEST_POLICY_GENERATION_TOKEN", token)
+        config = VLLMModelConfig(
+            host="0.0.0.0",
+            port=8081,
+            base_url="http://policy-router/v1",
+            api_key_env_var="TEST_POLICY_GENERATION_TOKEN",
+            model="dummy_model",
+            entrypoint="",
+            name="policy-model",
+            return_token_id_information=False,
+            uses_reasoning_parser=False,
+        )
+
+        model = VLLMModel(
+            config=config,
+            server_client=MagicMock(spec=ServerClient, global_config_dict={}),
+        )
+
+        assert model._clients[0].api_key == token
+        assert config.api_key is None
+        assert token not in json.dumps(config.model_dump(mode="json"))
+
+    def test_api_key_env_var_fails_closed_when_unavailable(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.delenv("TEST_POLICY_GENERATION_TOKEN", raising=False)
+        config = VLLMModelConfig(
+            host="0.0.0.0",
+            port=8081,
+            base_url="http://policy-router/v1",
+            api_key_env_var="TEST_POLICY_GENERATION_TOKEN",
+            model="dummy_model",
+            entrypoint="",
+            name="policy-model",
+            return_token_id_information=False,
+            uses_reasoning_parser=False,
+        )
+
+        with raises(RuntimeError, match="policy generation authentication is unavailable"):
+            VLLMModel(
+                config=config,
+                server_client=MagicMock(spec=ServerClient, global_config_dict={}),
+            )
+
     def test_session_client_routing_is_stable_across_workers(self, monkeypatch: MonkeyPatch) -> None:
         workers = [self._setup_server(monkeypatch) for _ in range(2)]
         for worker in workers:
