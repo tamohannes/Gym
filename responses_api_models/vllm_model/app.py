@@ -18,7 +18,7 @@ import os
 import re
 from copy import deepcopy
 from time import time
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple, Union
 from uuid import uuid4
 
 from aiohttp.client_exceptions import ClientResponseError
@@ -74,6 +74,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
 
     uses_reasoning_parser: bool
     uses_interleaved_reasoning: bool = True
+    # Which field to use when replaying parsed reasoning in prior assistant
+    # messages.  Some OpenAI-compatible providers accept only one spelling and
+    # reject a payload containing both aliases as a duplicate field.
+    assistant_reasoning_history_field: Literal["reasoning_content", "reasoning", "both"] = "both"
     replace_developer_role_with_system: bool = False
 
     # Whether or not the model can generate a reasoning output, and called again to produce additional reasoning output.
@@ -339,11 +343,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                     reasoning_matches, remaining_content = self._converter._extract_reasoning_from_content(content)
                     message_dict["content"] = remaining_content
                     if reasoning_matches and self.config.uses_interleaved_reasoning:
-                        message_dict["reasoning_content"] = reasoning_matches[0]
-
-                        # TODO when NeMo RL migrates to vLLM>=0.16.0, remove the reasoning_content support above.
-                        # Starting with vLLM 0.16.0, the `reasoning_content` field has been deprecated in favor of just `reasoning`
-                        message_dict["reasoning"] = reasoning_matches[0]
+                        self._set_assistant_reasoning_history(message_dict, reasoning_matches[0])
                 elif isinstance(content, list):
                     reasoning_content = None
                     for content_item_dict in content:
@@ -357,9 +357,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                         # Even though we set the reasoning content already here, we still loop through all the content item dicts for the assert above.
                         content_item_dict["text"] = remaining_content
                         if reasoning_matches and self.config.uses_interleaved_reasoning:
-                            message_dict["reasoning_content"] = reasoning_matches[0]
-                            # See the TODO wrt reasoning_content above
-                            message_dict["reasoning"] = reasoning_matches[0]
+                            self._set_assistant_reasoning_history(message_dict, reasoning_matches[0])
                 elif not content:
                     # No content or content None is a no-op
                     pass
@@ -437,6 +435,14 @@ class VLLMModel(SimpleResponsesAPIModel):
                 body_dict.setdefault("messages", []).append({"role": "user", "content": list(audio_blocks)})
 
         return body_dict
+
+    def _set_assistant_reasoning_history(self, message_dict: Dict[str, Any], reasoning: str) -> None:
+        """Attach parsed reasoning using the configured provider field name."""
+        field = self.config.assistant_reasoning_history_field
+        if field in ("reasoning_content", "both"):
+            message_dict["reasoning_content"] = reasoning
+        if field in ("reasoning", "both"):
+            message_dict["reasoning"] = reasoning
 
     async def chat_completions(
         self, request: Request, body: NeMoGymChatCompletionCreateParamsNonStreaming = Body()

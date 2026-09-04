@@ -1,0 +1,32 @@
+bbh_aviary_resources_server:
+  resources_servers:
+    aviary:
+      entrypoint: client_app.py
+      domain: coding
+      server_url: http://127.0.0.1:8523
+      api_key: EMPTY
+bbh_aviary_agent:
+  responses_api_agents:
+    aviary_agent:
+      entrypoint: app.py
+      resources_server: {type: resources_servers, name: bbh_aviary_resources_server}
+      model_server: {type: responses_api_models, name: policy_model}
+      max_steps: 100
+      max_total_sequence_length: 32768
+      # Keep ONLY the final conversation snapshot in response.output.
+      #
+      # The agent appends agent_state.input once per turn, and that field is rebuilt each turn as
+      # the FULL history rather than a delta -- so snapshot k is an exact byte-prefix of snapshot
+      # k+1, and an N-turn rollout stores the same conversation N times. Measured over the 2383
+      # train rollouts: 91.6% of bytes redundant, 11.9x inflation, 2.8GB where 0.24GB carries the
+      # same information. That is not cosmetic: it exhausted a 915GB disk mid-run and truncated a
+      # write, corrupting the output file and costing a resume.
+      #
+      # Safe because output stays a LIST OF ONE: every consumer reads output[-1]
+      # (bbh/data/load.py, adapters/bbh_tools/extract_trace.py, scripts/rollout_health.py) and is
+      # unaffected. The one consumer that used len(output) as a turn count is
+      # scripts/analyze_pi_pilot.py, which now prefers the _ng_num_snapshots field.
+      #
+      # This must stay INSIDE aviary_agent. At the top level of the yaml it is silently ignored --
+      # same class of no-op as the AGENT_MAX_STEPS/max_steps split noted above.
+      keep_all_transitions: false

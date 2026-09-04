@@ -3437,6 +3437,48 @@ class TestAudioDataSplice:
         assert result["messages"][0]["content"] == "hi"
 
 
+@mark.parametrize(
+    ("field", "expected_keys"),
+    [
+        ("reasoning_content", {"reasoning_content"}),
+        ("reasoning", {"reasoning"}),
+        ("both", {"reasoning_content", "reasoning"}),
+    ],
+)
+def test_assistant_reasoning_history_field(field: str, expected_keys: set[str]) -> None:
+    """Prior-turn reasoning uses only the provider field selected in config."""
+    config = VLLMModelConfig(
+        host="0.0.0.0",
+        port=8080,
+        entrypoint="",
+        name="vllm_model",
+        base_url="http://localhost:9999/v1",
+        api_key="dummy_key",  # pragma: allowlist secret
+        model="dummy-model",
+        return_token_id_information=False,
+        uses_reasoning_parser=True,
+        uses_interleaved_reasoning=True,
+        assistant_reasoning_history_field=field,
+    )
+    model = VLLMModel(config=config, server_client=MagicMock(spec=ServerClient))
+    body = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "<think>private reasoning</think>visible answer",
+            }
+        ]
+    }
+
+    result = model._preprocess_chat_completion_create_params(MagicMock(), body)
+
+    assistant = result["messages"][0]
+    assert assistant["content"] == "visible answer"
+    assert {key for key in ("reasoning_content", "reasoning") if key in assistant} == expected_keys
+    for key in expected_keys:
+        assert assistant[key] == "private reasoning"
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Audio sidechannel: file-path mode (metadata.audio_path)
 #

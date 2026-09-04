@@ -15,7 +15,10 @@ import json
 import uuid
 from unittest.mock import AsyncMock, MagicMock, call
 
+import aiohttp
+import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from nemo_gym.openai_utils import (
     NeMoGymEasyInputMessage,
@@ -308,6 +311,375 @@ class TestApp:
         assert calls[4][1]["json"]["action"][0]["call_id"] == "call_2"
         assert calls[5] == call(server_name="my resources name", url_path="/close", json={"env_id": env_id})
 
+    async def _run_two_step(
+        self,
+        usages=(None, None),
+        tool_arguments: tuple[str, str] | None = None,
+        return_calls: bool = False,
+        **cfg_kwargs,
+    ):
+        """Drive the same 2-turn rollout used by test_responses_multi_step."""
+        if tool_arguments is None:
+            tool_arguments = (json.dumps({"arg": "val1"}), json.dumps({"arg": "val2"}))
+        config = AviaryAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="",
+            model_server=ModelServerRef(type="responses_api_models", name="my model name"),
+            resources_server=ResourcesServerRef(type="resources_servers", name="my resources name"),
+            **cfg_kwargs,
+        )
+        agent = AviaryAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        env_id = str(uuid.uuid4())
+
+        def _resp(i, call_id, usage, arguments):
+            return {
+                "id": f"resp_{i}",
+                "created_at": 1753983920.0 + i,
+                "model": "dummy_model",
+                "object": "response",
+                "output": [
+                    NeMoGymResponseFunctionToolCall(
+                        call_id=call_id, name=f"tool_{i}", arguments=arguments
+                    ).model_dump()
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+                "usage": usage,
+            }
+
+        dotjson_mock = AsyncMock()
+        dotjson_mock.json.side_effect = [
+            {"env_id": env_id, "obs": [{"role": "user", "content": "Step 0"}], "tools": []},
+            _resp(1, "call_1", usages[0], tool_arguments[0]),
+            {
+                "obs": [{"type": "function_call_output", "call_id": "call_1", "output": "Result 1"}],
+                "reward": 0.0,
+                "done": False,
+            },
+            _resp(2, "call_2", usages[1], tool_arguments[1]),
+            {
+                "obs": [{"type": "function_call_output", "call_id": "call_2", "output": "Result 2"}],
+                "reward": 1.0,
+                "done": True,
+            },
+            {"message": "Success", "success": True},
+        ]
+        dotjson_mock.raise_for_status = MagicMock()
+        dotjson_mock.cookies = MagicMock()
+        agent.server_client.post = AsyncMock(return_value=dotjson_mock)
+
+        response = await agent.responses(
+            AviaryAgentRunRequest(
+                task_idx=42, responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[])
+            )
+        )
+        if return_calls:
+            return response, agent.server_client.post.await_args_list
+        return response
+
+    async def test_responses_normalizes_invalid_tool_arguments(self) -> None:
+        valid_arguments = '{"z": 2, "a": 1}'
+        expected_valid_arguments = '{"a":1,"z":2}'
+
+        for invalid_arguments in ("not-json", "[]"):
+            response, calls = await self._run_two_step(
+                tool_arguments=(invalid_arguments, valid_arguments),
+                return_calls=True,
+            )
+
+            first_resource_call = calls[2][1]["json"]["action"][0]
+            assert first_resource_call["arguments"] == "{}"
+
+            next_provider_input = calls[3][1]["json"].input
+            first_history_call = next(
+                item for item in next_provider_input if getattr(item, "call_id", None) == "call_1"
+            )
+            assert first_history_call.arguments == "{}"
+
+            second_resource_call = calls[4][1]["json"]["action"][0]
+            assert second_resource_call["arguments"] == expected_valid_arguments
+            assert json.loads(second_resource_call["arguments"]) == json.loads(valid_arguments)
+
+            assert response.invalid_tool_arg_calls == 1
+            final_snapshot = response.output[-1]
+            final_calls = {
+                item.call_id: item for item in final_snapshot if getattr(item, "type", None) == "function_call"
+            }
+            assert final_calls["call_1"].arguments == "{}"
+            assert final_calls["call_2"].arguments == expected_valid_arguments
+
+    async def test_provider_failure_after_success_is_not_returned_as_a_rollout(self) -> None:
+        config = AviaryAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="",
+            model_server=ModelServerRef(type="responses_api_models", name="my model name"),
+            resources_server=ResourcesServerRef(type="resources_servers", name="my resources name"),
+        )
+        agent = AviaryAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        env_id = str(uuid.uuid4())
+        provider_error = aiohttp.ClientResponseError(
+            request_info=MagicMock(real_url="https://provider.invalid/v1/responses"),
+            history=(),
+            status=500,
+            message="upstream retries exhausted",
+        )
+
+        response_mock = AsyncMock()
+        response_mock.json.side_effect = [
+            {"env_id": env_id, "obs": [{"role": "user", "content": "Step 0"}], "tools": []},
+            {
+                "id": "resp_1",
+                "created_at": 1753983920.0,
+                "model": "dummy_model",
+                "object": "response",
+                "output": [
+                    NeMoGymResponseFunctionToolCall(
+                        call_id="call_1",
+                        name="tool_1",
+                        arguments=json.dumps({"arg": "value"}),
+                    ).model_dump()
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+            {
+                "obs": [{"type": "function_call_output", "call_id": "call_1", "output": "Result 1"}],
+                "reward": 0.0,
+                "done": False,
+            },
+        ]
+        # Called by seed_session, the first provider response, then both local
+        # attempts for the second provider response. Resource /step does not
+        # call raise_for_status.
+        response_mock.raise_for_status = MagicMock(side_effect=[None, None, provider_error, provider_error])
+        response_mock.cookies = MagicMock()
+        agent.server_client.post = AsyncMock(return_value=response_mock)
+
+        request = AviaryAgentRunRequest(
+            task_idx=42,
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        )
+        with pytest.raises(aiohttp.ClientResponseError, match="upstream retries exhausted"):
+            await agent.responses(request)
+
+        calls = agent.server_client.post.await_args_list
+        assert [item.kwargs["url_path"] for item in calls] == [
+            "/seed_session",
+            "/v1/responses",
+            "/step",
+            "/v1/responses",
+            "/v1/responses",
+            "/close",
+        ]
+        assert calls[-1] == call(
+            server_name="my resources name",
+            url_path="/close",
+            json={"env_id": env_id},
+        )
+
+    async def test_provider_failure_is_retried_once_then_succeeds(self) -> None:
+        config = AviaryAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="",
+            max_steps=1,
+            model_server=ModelServerRef(type="responses_api_models", name="my model name"),
+            resources_server=ResourcesServerRef(type="resources_servers", name="my resources name"),
+        )
+        agent = AviaryAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        env_id = str(uuid.uuid4())
+        provider_error = aiohttp.ClientResponseError(
+            request_info=MagicMock(real_url="https://provider.invalid/v1/responses"),
+            history=(),
+            status=500,
+            message="first local attempt failed",
+        )
+
+        def _response(payload, *, error=None, cookies=None):
+            response = MagicMock()
+            response.raise_for_status = MagicMock(side_effect=error)
+            response.json = AsyncMock(return_value=payload)
+            response.cookies = cookies
+            return response
+
+        successful_model_payload = {
+            "id": "resp_retry_success",
+            "created_at": 1753983920.0,
+            "model": "dummy_model",
+            "object": "response",
+            "output": [
+                NeMoGymResponseFunctionToolCall(
+                    call_id="call_retry",
+                    name="tool_retry",
+                    arguments=json.dumps({"z": 2, "a": 1}),
+                ).model_dump()
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+        agent.server_client.post = AsyncMock(
+            side_effect=[
+                _response({"env_id": env_id, "obs": [{"role": "user", "content": "Step 0"}], "tools": []}),
+                _response({}, error=provider_error),
+                _response(successful_model_payload, cookies=MagicMock()),
+                _response(
+                    {
+                        "obs": [
+                            {
+                                "type": "function_call_output",
+                                "call_id": "call_retry",
+                                "output": "Result",
+                            }
+                        ],
+                        "reward": 1.0,
+                        "done": True,
+                    }
+                ),
+                _response({"message": "Success", "success": True}),
+            ]
+        )
+
+        response = await agent.responses(
+            AviaryAgentRunRequest(
+                task_idx=42,
+                responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            )
+        )
+
+        assert response.id == "resp_retry_success"
+        assert response.invalid_tool_arg_calls == 0
+        calls = agent.server_client.post.await_args_list
+        assert [item.kwargs["url_path"] for item in calls] == [
+            "/seed_session",
+            "/v1/responses",
+            "/v1/responses",
+            "/step",
+            "/close",
+        ]
+        resource_arguments = calls[3].kwargs["json"]["action"][0]["arguments"]
+        assert resource_arguments == '{"a":1,"z":2}'
+
+    async def test_invalid_provider_schema_is_not_retried(self) -> None:
+        config = AviaryAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="",
+            model_server=ModelServerRef(type="responses_api_models", name="my model name"),
+            resources_server=ResourcesServerRef(type="resources_servers", name="my resources name"),
+        )
+        agent = AviaryAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        env_id = str(uuid.uuid4())
+        response_mock = AsyncMock()
+        response_mock.json.side_effect = [
+            {"env_id": env_id, "obs": [{"role": "user", "content": "Step 0"}], "tools": []},
+            {"not": "a responses-api response"},
+        ]
+        response_mock.raise_for_status = MagicMock()
+        response_mock.cookies = MagicMock()
+        agent.server_client.post = AsyncMock(return_value=response_mock)
+
+        with pytest.raises(ValidationError):
+            await agent.responses(
+                AviaryAgentRunRequest(
+                    task_idx=42,
+                    responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+                )
+            )
+
+        calls = agent.server_client.post.await_args_list
+        assert [item.kwargs["url_path"] for item in calls] == [
+            "/seed_session",
+            "/v1/responses",
+            "/close",
+        ]
+
+    async def test_responses_accumulates_usage_across_model_turns(self) -> None:
+        first_usage = {
+            "input_tokens": 1,
+            "input_tokens_details": {"cached_tokens": 1},
+            "output_tokens": 2,
+            "output_tokens_details": {"reasoning_tokens": 2},
+            "total_tokens": 3,
+        }
+        second_usage = {
+            "input_tokens": 100,
+            "input_tokens_details": {"cached_tokens": 10},
+            "output_tokens": 200,
+            "output_tokens_details": {"reasoning_tokens": 20},
+            "total_tokens": 300,
+        }
+
+        response = await self._run_two_step(usages=(first_usage, second_usage))
+
+        assert response.usage is not None
+        assert response.usage.model_dump() == {
+            "input_tokens": 101,
+            "input_tokens_details": {"cached_tokens": 11},
+            "output_tokens": 202,
+            "output_tokens_details": {"reasoning_tokens": 22},
+            "total_tokens": 303,
+        }
+        assert response.policy_model_turns == 2
+        assert response.policy_usage_missing_turns == 0
+        assert response.policy_usage_complete is True
+
+    async def test_responses_marks_usage_incomplete_when_final_turn_omits_it(self) -> None:
+        first_usage = {
+            "input_tokens": 7,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 11,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 18,
+        }
+
+        response = await self._run_two_step(usages=(first_usage, None))
+
+        assert response.usage is not None
+        assert response.usage.model_dump() == first_usage
+        assert response.policy_model_turns == 2
+        assert response.policy_usage_missing_turns == 1
+        assert response.policy_usage_complete is False
+
+    async def test_responses_marks_usage_incomplete_when_every_turn_omits_it(self) -> None:
+        response = await self._run_two_step(usages=(None, None))
+
+        assert response.usage is None
+        assert response.policy_model_turns == 2
+        assert response.policy_usage_missing_turns == 2
+        assert response.policy_usage_complete is False
+
+    async def test_keep_all_transitions_false_keeps_only_final_snapshot(self) -> None:
+        """keep_all_transitions=False must drop redundant snapshots without losing content."""
+        kept_all = await self._run_two_step()
+        kept_last = await self._run_two_step(keep_all_transitions=False)
+
+        assert len(kept_all.output) == 2, "default must still record one snapshot per turn"
+        assert len(kept_last.output) == 1, "keep_all_transitions=False must keep exactly one"
+        assert isinstance(kept_last.output, list), "output must stay a list; output[-1] is the API"
+        assert kept_last.output[-1] == kept_all.output[-1]
+        assert kept_last.contains_transitions is True
+
+    async def test_keep_all_transitions_defaults_to_true(self) -> None:
+        config = AviaryAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="",
+            model_server=ModelServerRef(type="responses_api_models", name="my model name"),
+            resources_server=ResourcesServerRef(type="resources_servers", name="my resources name"),
+            keep_all_transitionz=False,  # deliberate typo: extra keys are not rejected
+        )
+        assert config.keep_all_transitions is True
+
     async def test_responses_return_transitions_false(self) -> None:
         config = AviaryAgentConfig(
             host="0.0.0.0",
@@ -596,7 +968,7 @@ class TestApp:
                             {
                                 "call_id": "call_1",
                                 "name": "tool_1",
-                                "arguments": '{"arg": "val"}',
+                                "arguments": '{"arg":"val"}',
                                 "type": "function_call",
                                 "id": None,
                                 "status": None,

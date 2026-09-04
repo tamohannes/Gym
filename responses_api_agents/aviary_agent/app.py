@@ -11,14 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 import logging
 from collections.abc import Sequence
-from typing import List, cast
+from typing import Any, List, cast
 
 import aiohttp
 from pydantic import ConfigDict, Field, ValidationError
-from tenacity import retry, stop_after_attempt, wait_exponential_jitter
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
 
 from nemo_gym.base_resources_server import BaseRunRequest
 from nemo_gym.base_responses_api_agent import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
@@ -45,6 +46,38 @@ from resources_servers.aviary.schemas import (
 
 logger = logging.getLogger(__name__)
 
+_MODEL_SERVER_RETRYABLE_ERRORS = (asyncio.TimeoutError, aiohttp.ClientError, json.JSONDecodeError)
+
+
+def _normalize_tool_call_arguments(
+    model_output: list[NeMoGymResponseOutputItem],
+) -> tuple[list[NeMoGymResponseOutputItem], int]:
+    """Return tool calls with safe, deterministic JSON-object arguments."""
+    normalized_output: list[NeMoGymResponseOutputItem] = []
+    invalid_tool_arg_calls = 0
+    for output_item in model_output:
+        if not isinstance(output_item, NeMoGymResponseFunctionToolCall):
+            normalized_output.append(output_item)
+            continue
+
+        try:
+            parsed_arguments = json.loads(output_item.arguments)
+            if not isinstance(parsed_arguments, dict):
+                raise ValueError("function-call arguments must decode to a JSON object")
+            normalized_arguments = json.dumps(
+                parsed_arguments,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError):
+            normalized_arguments = "{}"
+            invalid_tool_arg_calls += 1
+
+        normalized_output.append(output_item.model_copy(update={"arguments": normalized_arguments}))
+
+    return normalized_output, invalid_tool_arg_calls
+
 
 class AviaryAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef
@@ -59,6 +92,19 @@ class AviaryAgentConfig(BaseResponsesAPIAgentConfig):
         default=True,
         description="If True, return a list of transitions, instead of the "
         "whole trajectory as a single NeMoGymResponseOutputItem.",
+    )
+    keep_all_transitions: bool = Field(
+        default=True,
+        description="Only meaningful when return_transitions is True. Each transition appended "
+        "below is `agent_state.input`, which is rebuilt every turn as the FULL history rather "
+        "than a delta, so transition i is an exact byte-prefix of transition i+1 and an N-turn "
+        "rollout stores the same conversation N times. Measured on 299 BixBench-Hypothesis "
+        "rollouts: final trajectory 95.9 KB, stored record 1144 KB, 91.6% redundant (11.9x). On a "
+        "2384-rollout run that is 2.8 GB instead of 0.24 GB, and it exhausted a 915 GB disk and "
+        "truncated a write mid-line. Set False to keep only the final snapshot; `output` stays a "
+        "LIST OF ONE so `output[-1]` and contains_transitions are unchanged for every consumer. "
+        "Default stays True because the per-transition shape is what RL consumers were given in "
+        "PR #590, and nothing here can verify external trainers do not depend on it.",
     )
 
     # Doesn't cause an issue if not set, but if it is, then
@@ -136,6 +182,27 @@ class AviaryAgent(SimpleResponsesAPIAgent):
             raise ValueError("No observations in seed session response")
         return seed_session_response
 
+    @retry(
+        stop=stop_after_attempt(2),
+        wait=wait_exponential_jitter(initial=0.25, max=1.0, jitter=0.25),
+        retry=retry_if_exception_type(_MODEL_SERVER_RETRYABLE_ERRORS),
+        reraise=True,
+    )
+    async def _request_model_response(
+        self,
+        agent_state: NeMoGymResponseCreateParamsNonStreaming,
+        model_server_cookies: Any,
+    ) -> tuple[Any, Any]:
+        """Call the local model server, retrying only transient request failures."""
+        raw_model_response = await self.server_client.post(
+            server_name=self.config.model_server.name,
+            url_path="/v1/responses",
+            json=agent_state,
+            cookies=model_server_cookies,
+        )
+        raw_model_response.raise_for_status()
+        return await raw_model_response.json(), raw_model_response.cookies
+
     async def responses(self, req: AviaryAgentRunRequest) -> AviaryNeMoGymResponse:
         req = req.model_copy(deep=True)
         body = req.responses_create_params
@@ -151,6 +218,10 @@ class AviaryAgent(SimpleResponsesAPIAgent):
 
         env_id = seed_session_response.env_id
         model_response: NeMoGymResponse | None = None
+        usage = None
+        policy_model_turns = 0
+        policy_usage_missing_turns = 0
+        invalid_tool_arg_calls = 0
         agent_state_history: list[NeMoGymResponseInput] = []
         all_messages: list[NeMoGymResponseOutputItem] = []
         model_server_cookies = None
@@ -165,29 +236,44 @@ class AviaryAgent(SimpleResponsesAPIAgent):
 
                 # Sample action from model
                 try:
-                    raw_model_response = await self.server_client.post(
-                        server_name=self.config.model_server.name,
-                        url_path="/v1/responses",
-                        json=agent_state,
-                        cookies=model_server_cookies,
+                    model_response_json, model_server_cookies = await self._request_model_response(
+                        agent_state,
+                        model_server_cookies,
                     )
-                    raw_model_response.raise_for_status()
-                    model_server_cookies = raw_model_response.cookies
-                    model_response_json = await raw_model_response.json()
-                except (json.JSONDecodeError, aiohttp.ClientResponseError) as e:
-                    # JSONDecodeError will be thrown if there's an underlying openai error.
-                    # For now, we break. Default reward of 0 will be returned when /verify is called.
-                    logger.warning(f"Error calling /v1/responses: {e!r}. Response: {raw_model_response.text!r}.")
-                    break
+                except _MODEL_SERVER_RETRYABLE_ERRORS as e:
+                    # A provider failure is not a model failure. Propagate it after the
+                    # environment is closed so rollout collection does not cache the previous
+                    # successful turn as a completed zero-reward sample.
+                    logger.warning("Error calling /v1/responses after two local attempts: %r.", e)
+                    raise
 
                 try:
                     model_response = NeMoGymResponse.model_validate(model_response_json)
                 except ValidationError as e:
                     logger.warning(f"Error validating model response: {e!r}. Response: {model_response_json!r}.")
-                    break
+                    raise
+
+                model_output, invalid_calls_this_turn = _normalize_tool_call_arguments(model_response.output)
+                invalid_tool_arg_calls += invalid_calls_this_turn
+                model_response.output = model_output
+
+                # Report policy usage over every model turn. Also expose whether every turn
+                # supplied usage: a partial token sum must not look complete downstream.
+                policy_model_turns += 1
+                turn_usage = model_response.usage
+                model_response.usage = None
+                if turn_usage is None:
+                    policy_usage_missing_turns += 1
+                elif usage is None:
+                    usage = turn_usage
+                else:
+                    usage.input_tokens += turn_usage.input_tokens
+                    usage.input_tokens_details.cached_tokens += turn_usage.input_tokens_details.cached_tokens
+                    usage.output_tokens += turn_usage.output_tokens
+                    usage.output_tokens_details.reasoning_tokens += turn_usage.output_tokens_details.reasoning_tokens
+                    usage.total_tokens += turn_usage.total_tokens
 
                 # Parse model response
-                model_output = model_response.output
                 all_fn_calls: List[NeMoGymResponseFunctionToolCall] = [
                     o for o in model_output if o.type == "function_call"
                 ]
@@ -225,7 +311,13 @@ class AviaryAgent(SimpleResponsesAPIAgent):
 
                 agent_state = self.update_agent_state(agent_state, model_output, obs, successful_transition)
                 if self.config.return_transitions:
-                    agent_state_history.append(cast(NeMoGymResponseInput, agent_state.input))
+                    snapshot = cast(NeMoGymResponseInput, agent_state.input)
+                    if self.config.keep_all_transitions:
+                        agent_state_history.append(snapshot)
+                    else:
+                        # Replace rather than append. Safe because update_agent_state builds a
+                        # fresh list every turn, so no earlier snapshot aliases this one.
+                        agent_state_history = [snapshot]
                 else:
                     all_messages.extend(model_output)
                     if successful_transition:
@@ -248,6 +340,11 @@ class AviaryAgent(SimpleResponsesAPIAgent):
             "group_id": str(req.task_idx),
             "contains_transitions": self.config.return_transitions,
             "output": agent_state_history if self.config.return_transitions else all_messages,
+            "usage": usage,
+            "policy_model_turns": policy_model_turns,
+            "policy_usage_missing_turns": policy_usage_missing_turns,
+            "policy_usage_complete": policy_usage_missing_turns == 0,
+            "invalid_tool_arg_calls": invalid_tool_arg_calls,
         }
         output = AviaryNeMoGymResponse.model_validate(model_response.model_dump() | output_overrides)
         return output

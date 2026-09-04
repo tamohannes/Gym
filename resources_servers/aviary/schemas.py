@@ -72,6 +72,10 @@ class AviaryNeMoGymResponse(NeMoGymResponse):
     group_id: str
     contains_transitions: bool
     output: list[NeMoGymResponseOutputItem] | list[list[NeMoGymResponseOutputItem]]
+    policy_model_turns: int = 0
+    policy_usage_missing_turns: int = 0
+    policy_usage_complete: bool = False
+    invalid_tool_arg_calls: int = 0
 
 
 class AviaryAgentVerifyRequest(BaseVerifyRequest):
