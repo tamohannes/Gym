@@ -24,18 +24,21 @@ Usage (inside container):
 """
 
 import argparse
+import hmac
 import inspect
 import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from contextlib import asynccontextmanager
 from typing import Dict, Optional
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 
@@ -126,6 +129,24 @@ async def lifespan(app: FastAPI):
 # =============================================================================
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")
+async def require_runtime_bearer(request: Request, call_next):
+    """Reject every request that lacks this runtime's host-held bearer token."""
+    expected = getattr(app.state, "auth_token", None)
+    authorization = request.headers.get("authorization", "")
+    scheme, separator, supplied = authorization.partition(" ")
+    authenticated = bool(
+        expected and separator and scheme.lower() == "bearer" and hmac.compare_digest(supplied, expected)
+    )
+    if not authenticated:
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Unauthorized"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return await call_next(request)
 
 
 _BLACKLISTED_COMMAND_PATTERNS = [
@@ -464,6 +485,35 @@ def setup_singularity_environment(workdir: str) -> None:
     logger.debug("Singularity environment setup complete")
 
 
+def _read_and_remove_auth_token(path: str) -> str:
+    """Read one private token file, close its FD, and unlink it before serving."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("Authentication token path is not a regular file")
+        if info.st_size < 32 or info.st_size > 4096:
+            raise RuntimeError("Authentication token file has an invalid size")
+        payload = os.read(fd, 4097)
+        if len(payload) != info.st_size:
+            raise RuntimeError("Authentication token file changed while being read")
+    finally:
+        os.close(fd)
+        os.unlink(path)
+    try:
+        token = payload.decode("ascii")
+    except UnicodeDecodeError:
+        raise RuntimeError("Authentication token must be ASCII") from None
+    if not token or any(character.isspace() for character in token):
+        raise RuntimeError("Authentication token has invalid contents")
+    return token
+
+
 # =============================================================================
 # Main Entry Point
 # =============================================================================
@@ -473,10 +523,18 @@ def main():
     parser = argparse.ArgumentParser(description="FastAPI server for Singularity container")
     parser.add_argument("--port", type=int, required=True, help="Port to listen on")
     parser.add_argument("--workdir", type=str, default="/app", help="Working directory")
+    parser.add_argument(
+        "--auth-token-file",
+        type=str,
+        required=True,
+        help="One-use bearer-token file removed before the server accepts requests",
+    )
     args = parser.parse_args()
 
     # Setup logging first so all subsequent messages are captured
     setup_logging()
+
+    app.state.auth_token = _read_and_remove_auth_token(args.auth_token_file)
 
     logger.debug(f"Starting server on port {args.port}, workdir={args.workdir}")
 

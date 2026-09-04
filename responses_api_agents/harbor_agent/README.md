@@ -405,31 +405,40 @@ without involving NeMo Gym's model-server routing.
 
 ## NeMo RL Training
 
-### Required patches to Gym
+### SciProbe task banks
 
-Pass `chat_template_kwargs` to the tokenize endpoint.
+Use `configs/harbor_agent_sciprobe.yaml` with the output of
+`sciprobe probes export-harbor`. The two paths have different consumers:
 
-**`Gym/responses_api_models/vllm_model/app.py`** — the `/tokenize` endpoint must
-receive `chat_template_kwargs` (e.g., `truncate_history_thinking: false`) to match
-the tokenization used during chat completion. Without this, the tokenize call uses
-the template's default `truncate_history_thinking=True`, which strips reasoning from
-historical messages and breaks token contiguity in multi-turn training.
+- Set `SCIPROBE_HARBOR_TASKS_DIR` to `<bank>/tasks`; Harbor discovers task
+  directories there.
+- Set NeMo-RL's training `data_path` to `<bank>/train.jsonl`; each row routes
+  one probe through `agent_ref.name=harbor_agent` and the `sciprobe` dataset
+  alias. Do not duplicate rows for GRPO attempts; use
+  `grpo.num_generations_per_prompt: 8`.
 
-Change the tokenize body construction from:
+The `docker_image` recorded in each task must already contain Python 3,
+FastAPI, Uvicorn, and the scientific packages used by its grader. SciProbe's
+generated `setup.sh` stages probe data; it does not install the command server.
+For example, a plain `ubuntu:22.04` image is not a runnable training image.
 
-```python
-for key in ("model", "messages", "tools"):
-    if key in body_dict:
-        tokenize_body_dict[key] = body_dict[key]
-```
+Before training, run `sciprobe probes validate-harbor --bank <bank>`. The config
+requests verifier isolation profile `sciprobe-answer-json-v1`. The paired
+runtime implementation starts a fresh verifier runtime and carries only
+`/app/answer.json` across; do not treat that isolation as production-ready
+until its real-runtime smoke test passes. A valid verifier reward of zero
+remains trainable. Missing verifier output or an invalid token trace carries
+`_ng_failure_class`; the paired NeMo-RL adapter must consume that sentinel
+before trajectory parsing so infrastructure failures never become wrong-answer
+rewards.
 
-To:
+### Tokenization requirement
 
-```python
-for key in ("model", "messages", "tools", "chat_template_kwargs"):
-    if key in body_dict:
-        tokenize_body_dict[key] = body_dict[key]
-```
+The vLLM model adapter already forwards `chat_template_kwargs` to its `/tokenize`
+request through `VLLMModel._TOKENIZE_CHAT_FIELDS`. Keep that field aligned with
+chat completion; otherwise settings such as `truncate_history_thinking: false`
+can produce different tokens for the same multi-turn history and the Harbor
+rollout will be rejected as non-contiguous.
 
 ### Recommended settings
 
@@ -484,17 +493,19 @@ on long-running cluster jobs. Job outputs are grouped by day in `harbor_jobs_dir
 
 ### Known failure cases during RL training
 
-When the Harbor agent fails during rollout collection, the sample returns `reward=0.0`
-and an empty `output` list (no output items with `generation_token_ids`). 
+When the Harbor agent cannot produce a trainable rollout, it returns
+`_ng_failure_class=harbor_agent_error` and `instance_config.mask_sample=true`.
+NeMo-RL must consume that sentinel before trajectory parsing. A genuine verifier
+`reward=0.0` has no sentinel and remains a normal policy outcome.
 
 Common symptom: `IndexError: list index out of range` at `rollouts.py:1185`. This
 usually means at least one rollout returned an empty `input_message_log`, and a
 single failed rollout then crashes the entire training step. To identify which
 rollout failed, scan the harbor job directories.
 
-A recommended mitigation is to tolerate empty/failed rollouts by marking them as
-degenerate, keeping training alive, and excluding those samples from gradient
-contribution while tracking their rate in metrics.
+Do not convert an absent verifier reward to a plain zero: that would train on an
+infrastructure result. The paired NeMo-RL adapter maps the sentinel to its bounded
+rollout retry path; only a valid reward and aligned token trace reach GRPO.
 
 **Failure scenarios that produce empty output:**
 

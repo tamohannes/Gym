@@ -25,7 +25,9 @@ import pytest
 
 from nemo_gym.base_resources_server import AggregateMetricsRequest
 from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.rollout_collection import NG_FAILURE_CLASS_KEY
 from responses_api_agents.harbor_agent.app import (
+    HARBOR_AGENT_FAILURE_CLASS,
     HarborAgent,
     HarborAgentConfig,
     HarborRunRequest,
@@ -145,9 +147,9 @@ DEFAULT_TRAJECTORY = _make_trajectory(
             tool_calls=[_bash_tool_call("call_1_1", "sed -i 's/+ '2'/+ 2/' foo.py\n")],
             prompt_tokens=700,
             completion_tokens=80,
-            prompt_token_ids=[103, 104, 105],
+            prompt_token_ids=[100, 101, 102, 200, 201, 202, 103, 104, 105],
             completion_token_ids=[203, 204, 205],
-            logprobs=[-0.04, -0.05],
+            logprobs=[-0.04, -0.05, -0.06],
         ),
     ],
 )
@@ -177,9 +179,9 @@ TRAJECTORY_RAW_CONTENT = _make_trajectory(
             ),
             prompt_tokens=700,
             completion_tokens=80,
-            prompt_token_ids=[103, 104, 105],
+            prompt_token_ids=[100, 101, 102, 200, 201, 202, 103, 104, 105],
             completion_token_ids=[203, 204, 205],
-            logprobs=[-0.04, -0.05],
+            logprobs=[-0.04, -0.05, -0.06],
         ),
     ],
 )
@@ -356,7 +358,7 @@ class TestApp:
         assert msg0.prompt_token_ids == [100, 101, 102]
         assert msg0.generation_token_ids == [200, 201, 202]
         assert msg0.generation_log_probs == [-0.01, -0.02, -0.03]
-        assert msg3.prompt_token_ids == [103, 104, 105]
+        assert msg3.prompt_token_ids == [100, 101, 102, 200, 201, 202, 103, 104, 105]
         assert msg3.generation_token_ids == [203, 204, 205]
 
         assert response.response.parallel_tool_calls is False
@@ -417,7 +419,7 @@ class TestApp:
         msg0 = response.response.output[0]
         assert msg0.routed_experts == []
 
-    async def test_run_without_token_details(self):
+    async def test_run_without_token_details_is_masked_but_keeps_diagnostics(self):
         server = _make_server()
         trial_result = {
             **DEFAULT_TRIAL_RESULT,
@@ -431,6 +433,9 @@ class TestApp:
         assert "prompt_token_ids" not in out[0]
         assert "I will look at foo.py" in out[0]["content"][0]["text"]
         assert response.response.usage.total_tokens == 1380
+        dumped = response.model_dump()
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
 
     async def test_run_failed_execution(self):
         server = _make_server()
@@ -443,6 +448,213 @@ class TestApp:
         assert len(response.response.output) == 0
         assert response.responses_create_params.temperature == 0.3
         assert response.responses_create_params.input == []
+        dumped = response.model_dump()
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
+        assert "Harbor job failed" in dumped["error"]
+
+    async def test_valid_zero_reward_is_a_trainable_policy_outcome(self):
+        server = _make_server()
+        trial_result = {**DEFAULT_TRIAL_RESULT, "verifier_result": {"rewards": {"reward": 0.0}}}
+        with _harbor_run_mocks(trial_result=trial_result, trajectory=DEFAULT_TRAJECTORY):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert response.reward == 0.0
+        assert NG_FAILURE_CLASS_KEY not in dumped
+        assert not dumped.get("instance_config", {}).get("mask_sample", False)
+        assert response.response.output[0].generation_token_ids == [200, 201, 202]
+
+    async def test_malformed_reward_masks_but_preserves_the_partial_trajectory(self):
+        server = _make_server()
+        trial_result = {**DEFAULT_TRIAL_RESULT, "verifier_result": {"rewards": {"reward": "not-a-number"}}}
+        with _harbor_run_mocks(trial_result=trial_result, trajectory=DEFAULT_TRAJECTORY):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert response.reward == 0.0
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
+        assert response.response.output[0].generation_token_ids == [200, 201, 202]
+
+    async def test_missing_trajectory_is_an_infrastructure_failure(self):
+        server = _make_server()
+        with _harbor_run_mocks(trial_result=DEFAULT_TRIAL_RESULT, trajectory=None):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert response.reward == 0.0
+        assert response.response.output == []
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
+
+    async def test_trajectory_without_an_agent_output_is_an_infrastructure_failure(self):
+        server = _make_server()
+        user_only = _make_trajectory(steps=[_USER_STEP])
+        with _harbor_run_mocks(trial_result=DEFAULT_TRIAL_RESULT, trajectory=user_only):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert response.response.output == []
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
+
+    async def test_plain_assistant_turn_without_token_metadata_is_an_infrastructure_failure(self):
+        server = _make_server()
+        no_token_trajectory = _make_trajectory(
+            steps=[_USER_STEP, _make_step_agent(2, "I answered without token metadata.")]
+        )
+        with _harbor_run_mocks(trial_result=DEFAULT_TRIAL_RESULT, trajectory=no_token_trajectory):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert response.response.output
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
+        assert "no prompt token IDs" in dumped["error"]
+
+    async def test_mismatched_generation_tokens_and_logprobs_is_an_infrastructure_failure(self):
+        server = _make_server()
+        mismatched = _make_trajectory(
+            steps=[
+                _USER_STEP,
+                _make_step_agent(
+                    2,
+                    "Token metadata is inconsistent.",
+                    prompt_token_ids=[100, 101],
+                    completion_token_ids=[200, 201],
+                    logprobs=[-0.1],
+                ),
+            ]
+        )
+        with _harbor_run_mocks(trial_result=DEFAULT_TRIAL_RESULT, trajectory=mismatched):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
+        assert "mismatched generation token IDs" in dumped["error"]
+
+    async def test_non_contiguous_multi_turn_tokens_are_an_infrastructure_failure(self):
+        server = _make_server()
+        non_contiguous = _make_trajectory(
+            steps=[
+                _USER_STEP,
+                _make_step_agent(
+                    2,
+                    "First turn.",
+                    prompt_token_ids=[100, 101],
+                    completion_token_ids=[200],
+                    logprobs=[-0.1],
+                ),
+                _make_step_agent(
+                    3,
+                    "Second turn lost the prior tokens.",
+                    prompt_token_ids=[999, 300],
+                    completion_token_ids=[400],
+                    logprobs=[-0.2],
+                ),
+            ]
+        )
+        with _harbor_run_mocks(trial_result=DEFAULT_TRIAL_RESULT, trajectory=non_contiguous):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
+        assert "non-contiguous prompt token IDs" in dumped["error"]
+
+    async def test_one_malformed_turn_masks_an_otherwise_trainable_multi_turn_trajectory(self):
+        server = _make_server()
+        mixed = _make_trajectory(
+            steps=[
+                _USER_STEP,
+                _make_step_agent(
+                    2,
+                    "First turn is trainable.",
+                    prompt_token_ids=[100],
+                    completion_token_ids=[200],
+                    logprobs=[-0.1],
+                ),
+                _make_step_agent(3, "Second turn has no token metadata."),
+            ]
+        )
+        with _harbor_run_mocks(trial_result=DEFAULT_TRIAL_RESULT, trajectory=mixed):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
+        assert "turn 1 has no prompt token IDs" in dumped["error"]
+
+    async def test_post_verification_cleanup_exception_keeps_a_valid_sample(self):
+        server = _make_server()
+        trial_result = {
+            **DEFAULT_TRIAL_RESULT,
+            # Harbor can record a cleanup exception after verification has already
+            # produced a valid reward.  The reward and aligned token trace remain
+            # usable; verifier failures themselves never populate verifier_result.
+            "exception_info": {"exception_type": "RuntimeError"},
+        }
+        with _harbor_run_mocks(trial_result=trial_result, trajectory=DEFAULT_TRAJECTORY):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert response.response.output[0].generation_token_ids == [200, 201, 202]
+        assert response.reward == 1.0
+        assert NG_FAILURE_CLASS_KEY not in dumped
+        assert not dumped.get("instance_config", {}).get("mask_sample", False)
+
+    async def test_agent_timeout_with_a_graded_partial_trajectory_is_not_masked(self):
+        server = _make_server()
+        trial_result = {
+            **DEFAULT_TRIAL_RESULT,
+            "verifier_result": {"rewards": {"reward": 0.0}},
+            "exception_info": {"exception_type": "AgentTimeoutError"},
+        }
+        with _harbor_run_mocks(trial_result=trial_result, trajectory=DEFAULT_TRAJECTORY):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert response.reward == 0.0
+        assert dumped["agent_timeout_error"] == 1
+        assert NG_FAILURE_CLASS_KEY not in dumped
+        assert not dumped.get("instance_config", {}).get("mask_sample", False)
+        assert response.response.output[0].generation_token_ids == [200, 201, 202]
+
+    async def test_agent_timeout_without_a_trajectory_is_masked(self):
+        server = _make_server()
+        trial_result = {
+            **DEFAULT_TRIAL_RESULT,
+            "verifier_result": {"rewards": {"reward": 0.0}},
+            "exception_info": {"exception_type": "AgentTimeoutError"},
+        }
+        with _harbor_run_mocks(trial_result=trial_result, trajectory=None):
+            response = await server.run(_make_run_request())
+
+        dumped = response.model_dump()
+        assert dumped["agent_timeout_error"] == 1
+        assert dumped[NG_FAILURE_CLASS_KEY] == HARBOR_AGENT_FAILURE_CLASS
+        assert dumped["instance_config"]["mask_sample"] is True
+
+    async def test_failure_merges_existing_instance_config(self):
+        server = _make_server()
+        body = HarborRunRequest(
+            instance_id="scientific::test_task_123",
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
+                temperature=1.0,
+                top_p=1.0,
+                input=[],
+            ),
+            instance_config={"run_session_id": "session-1", "mask_sample": False},
+        )
+        with _harbor_run_mocks(trial_result=DEFAULT_TRIAL_RESULT, trajectory=None):
+            response = await server.run(body)
+
+        assert response.model_dump()["instance_config"] == {
+            "run_session_id": "session-1",
+            "mask_sample": True,
+        }
 
     @pytest.mark.parametrize(
         "model_name, expected",
@@ -650,6 +862,69 @@ class TestExtractReward:
     )
     def test_extract_reward(self, verifier_result, expected) -> None:
         assert HarborAgentUtils.extract_reward(verifier_result) == expected
+
+    @pytest.mark.parametrize(
+        "verifier_result, expected",
+        [
+            ({"rewards": {"reward": 1.0}}, (1.0, True)),
+            ({"rewards": {"reward": 0.0}}, (0.0, True)),
+            ({"rewards": {"accuracy": 0.75}}, (0.75, True)),
+            (None, (0.0, False)),
+            ({}, (0.0, False)),
+            ({"rewards": {}}, (0.0, False)),
+            ({"rewards": {"reward": "bad"}}, (0.0, False)),
+            ({"rewards": {"reward": "0"}}, (0.0, False)),
+            ({"rewards": {"reward": True}}, (0.0, False)),
+            ({"rewards": {"reward": float("nan")}}, (0.0, False)),
+            ({"rewards": {"reward": float("inf")}}, (0.0, False)),
+        ],
+    )
+    def test_extract_reward_with_validity(self, verifier_result, expected) -> None:
+        assert HarborAgentUtils.extract_reward_with_validity(verifier_result) == expected
+
+
+class TestTrainability:
+    @staticmethod
+    def _message(**overrides):
+        message = {
+            "type": "message",
+            "role": "assistant",
+            "prompt_token_ids": [10],
+            "generation_token_ids": [20],
+            "generation_log_probs": [-0.1],
+        }
+        message.update(overrides)
+        return message
+
+    @pytest.mark.parametrize(
+        "field, value, expected",
+        [
+            ("prompt_token_ids", [-1], "invalid prompt token IDs"),
+            ("generation_token_ids", [True], "invalid generation token IDs"),
+            ("generation_log_probs", [float("nan")], "invalid generation log-probabilities"),
+            ("generation_log_probs", [float("inf")], "invalid generation log-probabilities"),
+            ("generation_log_probs", ["-0.1"], "invalid generation log-probabilities"),
+        ],
+    )
+    def test_rejects_values_torch_cannot_train_on(self, field, value, expected) -> None:
+        error = HarborAgentUtils.trainability_error([self._message(**{field: value})])
+        assert error is not None
+        assert expected in error
+
+    def test_accepts_finite_aligned_contiguous_multi_turn_tokens(self) -> None:
+        messages = [
+            self._message(
+                prompt_token_ids=[10, 11],
+                generation_token_ids=[20],
+                generation_log_probs=[-0.1],
+            ),
+            self._message(
+                prompt_token_ids=[10, 11, 20, 30],
+                generation_token_ids=[40, 41],
+                generation_log_probs=[-0.2, -0.3],
+            ),
+        ]
+        assert HarborAgentUtils.trainability_error(messages) is None
 
 
 # ===========================================================================

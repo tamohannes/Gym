@@ -13,8 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import math
 import time
 from dataclasses import dataclass
+from numbers import Real
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
@@ -89,28 +91,92 @@ class HarborAgentUtils:
         }
 
     @staticmethod
-    def extract_reward(verifier_result: Optional[Dict[str, Any]]) -> float:
+    def extract_reward_with_validity(verifier_result: Optional[Dict[str, Any]]) -> tuple[float, bool]:
         """Extract reward from Harbor's VerifierResult.rewards dict.
 
         Harbor rewards are typically {"reward": 0.0 or 1.0} or a dict of named rewards.
-        Returns the primary reward value, defaulting to 0.0 on failure.
+        The boolean distinguishes a genuine numeric zero from missing or malformed verifier
+        output.  That distinction is required for RL: a real zero is a policy outcome, while an
+        invalid verifier result must be retried or masked as infrastructure failure.
         """
-        if verifier_result is None:
-            return 0.0
+        if not isinstance(verifier_result, dict):
+            return 0.0, False
 
         rewards = verifier_result.get("rewards")
         if not rewards or not isinstance(rewards, dict):
-            return 0.0
+            return 0.0, False
 
-        # Return the "reward" key if present, otherwise return the first value
-        if "reward" in rewards:
-            return float(rewards["reward"])
+        value = rewards.get("reward") if "reward" in rewards else next(iter(rewards.values()))
+        if isinstance(value, bool) or not isinstance(value, Real):
+            return 0.0, False
+        reward = float(value)
+        if not math.isfinite(reward):
+            return 0.0, False
+        return reward, True
 
-        # Fallback: return first reward value
-        for value in rewards.values():
-            return float(value)
+    @staticmethod
+    def extract_reward(verifier_result: Optional[Dict[str, Any]]) -> float:
+        """Compatibility wrapper returning zero for an invalid verifier result."""
+        reward, _valid = HarborAgentUtils.extract_reward_with_validity(verifier_result)
+        return reward
 
-        return 0.0
+    @staticmethod
+    def trainability_error(output_items: List[Dict[str, Any]]) -> Optional[str]:
+        """Return why a Harbor trajectory cannot be consumed by NeMo-RL.
+
+        NeMo-RL trains only response items with non-empty ``generation_token_ids``.
+        Its policy loss also requires exactly one generation log-probability per
+        generated token.  A plain assistant message is therefore not a partial
+        success: accepting it would either drop that turn silently or fail later in
+        rollout post-processing.  Function-call and observation items are allowed to
+        omit token metadata; the assistant message emitted for every Harbor agent
+        step is the policy-sampled item that must carry it.
+        """
+        assistant_messages = [
+            item
+            for item in output_items
+            if isinstance(item, dict) and item.get("type") == "message" and item.get("role") == "assistant"
+        ]
+        if not assistant_messages:
+            return "Harbor produced no assistant turns"
+
+        seen_token_ids: List[int] = []
+        for index, item in enumerate(assistant_messages):
+            prompt_token_ids = item.get("prompt_token_ids")
+            generation_token_ids = item.get("generation_token_ids")
+            generation_log_probs = item.get("generation_log_probs")
+            if not isinstance(prompt_token_ids, list) or not prompt_token_ids:
+                return f"Harbor assistant turn {index} has no prompt token IDs"
+            if not isinstance(generation_token_ids, list) or not generation_token_ids:
+                return f"Harbor assistant turn {index} has no generation token IDs"
+            if not isinstance(generation_log_probs, list) or not generation_log_probs:
+                return f"Harbor assistant turn {index} has no generation log-probabilities"
+            if any(
+                isinstance(token_id, bool) or not isinstance(token_id, int) or token_id < 0
+                for token_id in prompt_token_ids
+            ):
+                return f"Harbor assistant turn {index} has invalid prompt token IDs"
+            if any(
+                isinstance(token_id, bool) or not isinstance(token_id, int) or token_id < 0
+                for token_id in generation_token_ids
+            ):
+                return f"Harbor assistant turn {index} has invalid generation token IDs"
+            if any(
+                isinstance(log_prob, bool) or not isinstance(log_prob, Real) or not math.isfinite(float(log_prob))
+                for log_prob in generation_log_probs
+            ):
+                return f"Harbor assistant turn {index} has invalid generation log-probabilities"
+            if len(generation_token_ids) != len(generation_log_probs):
+                return (
+                    f"Harbor assistant turn {index} has mismatched generation token IDs "
+                    f"({len(generation_token_ids)}) and log-probabilities "
+                    f"({len(generation_log_probs)})"
+                )
+            if prompt_token_ids[: len(seen_token_ids)] != seen_token_ids:
+                return f"Harbor assistant turn {index} has non-contiguous prompt token IDs"
+            seen_token_ids = [*prompt_token_ids, *generation_token_ids]
+
+        return None
 
     # ------------------------------------------------------------------ #
     #  Input extraction — populate responses_create_params.input          #

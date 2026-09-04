@@ -1,0 +1,48 @@
+# Harbor/NeMo-RL adapter for SciProbe banks produced by
+# `sciprobe probes export-harbor`.
+#
+# Point SCIPROBE_HARBOR_TASKS_DIR at <export-bank>/tasks, not the bank root.
+# NeMo-RL reads <export-bank>/train.jsonl separately as its training dataset.
+harbor_agent:
+  responses_api_agents:
+    harbor_agent:
+      entrypoint: app.py
+      domain: agent
+      description: Harbor adapter for isolated SciProbe probe tasks.
+      value: Train a policy against executable scientific probes with binary verifier rewards.
+      concurrency: 64
+      harbor_ray_task_num_cpus: 0.25
+
+      harbor_datasets:
+        sciprobe:
+          local_dataset_path: ${oc.env:SCIPROBE_HARBOR_TASKS_DIR}
+          workdir: "/app"
+
+      harbor_agent_name: null
+      harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.terminus_2_nemo_gym:Terminus2NemoGym"
+      harbor_agent_kwargs:
+        max_turns: 20
+        interleaved_thinking: true
+        enable_summarize: false
+        collect_rollout_details: true
+        trajectory_config:
+          raw_content: true
+
+      harbor_environment_type: null
+      harbor_environment_import_path: "responses_api_agents.harbor_agent.custom_envs.singularity.singularity:SingularityEnvironment"
+      harbor_environment_kwargs:
+        singularity_image_cache_dir: ${oc.env:SCIPROBE_SINGULARITY_CACHE_DIR,responses_api_agents/harbor_agent/singularity_cache}
+        verifier_isolation_profile: "sciprobe-answer-json-v1"
+        sciprobe_answer_max_bytes: 1048576
+        workdir: "/app"
+
+      model_server:
+        type: responses_api_models
+        name: policy_model
+
+      harbor_agent_override_timeout: null
+      harbor_agent_max_timeout: 900
+      harbor_verifier_override_timeout: null
+      harbor_verifier_max_timeout: null
+      harbor_timeout_multiplier: null
+      harbor_jobs_dir: ${oc.env:SCIPROBE_HARBOR_JOBS_DIR,responses_api_agents/harbor_agent/jobs}

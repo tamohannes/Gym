@@ -43,7 +43,11 @@ from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
+from nemo_gym.rollout_collection import NG_FAILURE_CLASS_KEY
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
+
+
+HARBOR_AGENT_FAILURE_CLASS = "harbor_agent_error"
 
 
 class HarborDatasetSourceConfig(BaseModel):
@@ -267,6 +271,8 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 responses_create_params=responses_create_params,
             )
 
+            failure_reason: Optional[str] = None
+            exception_type: Optional[str] = None
             try:
                 params = dict(
                     job_config_dict=job_config_dict,
@@ -295,7 +301,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
 
                 # Extract reward from verifier result
                 verifier_result = trial_result.get("verifier_result")
-                reward = HarborAgentUtils.extract_reward(verifier_result)
+                reward, reward_is_valid = HarborAgentUtils.extract_reward_with_validity(verifier_result)
 
                 # Convert Harbor outputs to NeMo Gym response items:
                 # keep rich trajectory details, then overlay rollout token details when present.
@@ -307,6 +313,14 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 # Populate usage from trajectory final_metrics or agent_result
                 usage = HarborAgentUtils.extract_usage(trial_result, trajectory)
 
+                exception_info = trial_result.get("exception_info") or {}
+                exception_type = exception_info.get("exception_type") if isinstance(exception_info, dict) else None
+                trainability_error = HarborAgentUtils.trainability_error(output_items)
+                if trainability_error is not None:
+                    failure_reason = trainability_error
+                elif not reward_is_valid:
+                    failure_reason = "Harbor verifier produced no finite numeric reward"
+
             except Exception as e:
                 print(f"Error running Harbor job: {e}")
                 trial_result = None
@@ -316,6 +330,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 input_messages = []
                 usage = None
                 reward = 0.0
+                failure_reason = f"Harbor job failed: {type(e).__name__}: {e}"
 
             response = HarborAgentUtils.get_default_response_object()
             response["model"] = policy_model_name
@@ -330,18 +345,33 @@ class HarborAgent(SimpleResponsesAPIAgent):
             if input_messages:
                 updated_params = body.responses_create_params.model_copy(update={"input": input_messages})
 
-            verify_response = HarborVerifyResponse(
-                responses_create_params=updated_params,
-                reward=reward,
-                response=response,
-                instance_id=instance_id,
-                metadata=trial_result if trial_result else {},
-                context_length_exceeded_error=int(agent_error_flags.get("context_length_exceeded", False)),
-                memory_limit_exceeded_error=int(agent_error_flags.get("memory_limit_exceeded", False)),
-                agent_timeout_error=int(
-                    ((trial_result or {}).get("exception_info") or {}).get("exception_type") == "AgentTimeoutError"
-                ),
-            )
+            payload: dict[str, Any] = {
+                "responses_create_params": updated_params,
+                "reward": reward,
+                "response": response,
+                "instance_id": instance_id,
+                "metadata": trial_result if trial_result else {},
+                "context_length_exceeded_error": int(agent_error_flags.get("context_length_exceeded", False)),
+                "memory_limit_exceeded_error": int(agent_error_flags.get("memory_limit_exceeded", False)),
+                "agent_timeout_error": int(exception_type == "AgentTimeoutError"),
+            }
+            incoming_instance_config = (body.model_extra or {}).get("instance_config")
+            if isinstance(incoming_instance_config, dict):
+                payload["instance_config"] = dict(incoming_instance_config)
+            if failure_reason is not None:
+                reward = 0.0
+                payload["reward"] = reward
+                instance_config = dict(payload.get("instance_config") or {})
+                instance_config["mask_sample"] = True
+                payload.update(
+                    {
+                        NG_FAILURE_CLASS_KEY: HARBOR_AGENT_FAILURE_CLASS,
+                        "instance_config": instance_config,
+                        "error": failure_reason,
+                    }
+                )
+
+            verify_response = HarborVerifyResponse.model_validate(payload)
 
             # Save result to disk (folder = run_id, file = task name)
             output_path = output_file_dir / run_id
