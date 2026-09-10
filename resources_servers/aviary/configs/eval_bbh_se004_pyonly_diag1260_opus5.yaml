@@ -1,0 +1,25 @@
+# SE-004 Python-only TIMEOUT DIAGNOSTIC (BixBench val task 0, seed 0, Opus 5).
+# Byte-for-byte the same agent config as eval_bbh_se004_pyonly_canary_opus5.yaml except:
+#   - server_url port (so this run cannot collide with the completed primary attempt)
+#   - request_timeout: 1260  (the single explicitly authorized change; the primary attempt used the
+#     matched library default of 300, which is what ended that episode mid-analysis)
+# 1260 is the value the project's own later configs use
+# (eval_bbh_sci721_{ultra-cluster-train-seed8-r3,super-hosted-train-seed8-r3,lightning-cluster-train-seed8-r7}.yaml).
+# This is a capability-oriented diagnostic. It does NOT replace the 300 s matched primary observation.
+bbh_aviary_resources_server:
+  resources_servers:
+    aviary:
+      entrypoint: client_app.py
+      domain: coding
+      server_url: http://127.0.0.1:8463
+      api_key: EMPTY
+      verified: false
+      request_timeout: 1260
+bbh_aviary_agent:
+  responses_api_agents:
+    aviary_agent:
+      entrypoint: app.py
+      resources_server: {type: resources_servers, name: bbh_aviary_resources_server}
+      model_server: {type: responses_api_models, name: policy_model}
+      max_steps: 100
+      max_total_sequence_length: 32768

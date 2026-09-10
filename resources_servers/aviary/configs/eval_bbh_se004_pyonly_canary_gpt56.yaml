@@ -1,0 +1,23 @@
+# SE-004 Python-only frontier canary (BixBench val task 0, seed 0).
+# Field-for-field copy of the Nemotron 3 Ultra task-0 agent config written by
+# /home/htamoyan/workspace/sciprobe/local-bbh/run_local_bbh_task0.sh (July run that
+# produced rollouts-task0-fixed.jsonl). Only server_url port differs, so the two
+# canary arms can use distinct dataset-server ports. keep_all_transitions is left
+# unset so it takes its default (true) and full per-turn transitions are captured,
+# matching the July run which predates that flag.
+bbh_aviary_resources_server:
+  resources_servers:
+    aviary:
+      entrypoint: client_app.py
+      domain: coding
+      server_url: http://127.0.0.1:8462
+      api_key: EMPTY
+      verified: false
+bbh_aviary_agent:
+  responses_api_agents:
+    aviary_agent:
+      entrypoint: app.py
+      resources_server: {type: resources_servers, name: bbh_aviary_resources_server}
+      model_server: {type: responses_api_models, name: policy_model}
+      max_steps: 100
+      max_total_sequence_length: 32768
